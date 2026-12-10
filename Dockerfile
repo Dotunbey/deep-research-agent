@@ -3,7 +3,7 @@ FROM python:3.11-slim
 # Prevent Python from writing .pyc and buffer stdout/stderr
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PORT=8080 \
+    PORT=3000 \
     RUNS_DIR=/app/runs
 
 WORKDIR /app
@@ -47,6 +47,7 @@ COPY . /app
 # Create runs directory for mount/persistent storage
 RUN mkdir -p /app/runs
 
-EXPOSE 8080
+EXPOSE 3000
 
-CMD ["gunicorn", "-w", "4", "-k", "uvicorn.workers.UvicornWorker", "deep_research.server:app", "--bind", "0.0.0.0:8080"]
+# Bind to $PORT (defaults to 3000, Crowther Cloud's web-service port).
+CMD ["sh", "-c", "gunicorn -w 2 -k uvicorn.workers.UvicornWorker deep_research.server:app --bind 0.0.0.0:${PORT:-3000}"]

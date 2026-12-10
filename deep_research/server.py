@@ -7,6 +7,7 @@ POST /v1/research  -- push job to Azure Storage Queue (worker picks it up)
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -120,14 +121,18 @@ def _push_to_queue(job_id: str, payload: dict) -> bool:
 
     The worker Container App picks it up and runs the research.
     This is fire-and-forget — the worker writes completion status to disk.
+
+    When STORAGE_CONNECTION_STRING is unset (e.g. Crowther Cloud, which has
+    no storage queue), the job is instead executed in-process by
+    `_run_job_in_process`.
     """
     if not STORAGE_CONNECTION_STRING:
         print(
-            f"WARNING: STORAGE_CONNECTION_STRING not set. "
-            f"Job {job_id} queued to disk but not triggered.",
+            f"No STORAGE_CONNECTION_STRING set — running job {job_id} in-process.",
             flush=True,
         )
-        return False
+        asyncio.get_event_loop().run_in_executor(None, _run_job_in_process, job_id, payload)
+        return True
 
     try:
         from azure.storage.queue import QueueClient
@@ -144,6 +149,77 @@ def _push_to_queue(job_id: str, payload: dict) -> bool:
     except Exception as exc:
         print(f"WARNING: Failed to push queue message: {exc}", flush=True)
         return False
+
+
+def _run_job_in_process(job_id: str, payload: dict) -> None:
+    """Execute one research job in a background worker thread.
+
+    Mirrors what the Azure queue worker (deep_research.run_job) does, minus
+    the queue plumbing: builds settings from the payload, runs the research,
+    and writes completion status to job.json so the read endpoints can see it.
+    """
+    try:
+        from deep_research.agent import ResearchRunError, run_research
+        from deep_research.core.settings import Settings
+    except Exception as exc:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = f"Import failed: {exc}"
+        return
+
+    from deep_research.run_job import _settings_kwargs_from_payload
+
+    run_dir = _resolve_run_dir(job_id)
+    if run_dir is None:
+        run_dir = _get_runs_dir() / job_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+    job_file = run_dir / "job.json"
+    job_file.write_text(
+        json.dumps({"job_id": job_id, "status": "running", **payload}, indent=2),
+        encoding="utf-8",
+    )
+    JOBS[job_id]["status"] = "running"
+
+    settings_kwargs = _settings_kwargs_from_payload(payload, run_dir)
+    try:
+        settings = Settings.from_env(**settings_kwargs)
+        result = run_research(
+            question=payload.get("question", ""),
+            settings=settings,
+            progress_mode="quiet",
+            writing_guidance=payload.get("writing_guidance", ""),
+            run_dir=run_dir,
+        )
+    except ResearchRunError as exc:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(exc)
+        job_file.write_text(
+            json.dumps({"job_id": job_id, "status": "failed", "error": str(exc), **payload}, indent=2),
+            encoding="utf-8",
+        )
+        return
+    except Exception as exc:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(exc)
+        job_file.write_text(
+            json.dumps({"job_id": job_id, "status": "failed", "error": str(exc), **payload}, indent=2),
+            encoding="utf-8",
+        )
+        return
+
+    result_payload = {
+        "run_dir": str(result.run_dir),
+        "report_path": str(result.report_path),
+        "verification_path": str(result.verification_path),
+        "metrics_path": str(result.metrics_path),
+    }
+    JOBS[job_id]["status"] = "completed"
+    JOBS[job_id]["result"] = result_payload
+    job_file.write_text(
+        json.dumps({"job_id": job_id, "status": "completed", "result": result_payload, **payload}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"DONE: job {job_id} completed, report at {result.report_path}", flush=True)
+
 
 # ---------------------------------------------------------------------------
 # Endpoints
